@@ -2,22 +2,34 @@
 - name: Check Ansible version being executed matches expected version
   ansible.builtin.import_playbook: mttjohnson.infra.check_ansible_version
 
-# Mounting the attached volume is not necessary on a system container
-# - name: Format / Mount - attached volume
-#   ansible.builtin.import_playbook: volume_mount.yml
+# Attached data-disk handling (only virtual-machines with block device)
+# - name: Partition - attached volume
+#   ansible.builtin.import_playbook: mttjohnson.infra.partition_disk
+#   when:
+#     - attached_data_disk_type == "block"
+#     - attached_data_disk_partition | default(false) | bool
 #   vars:
 #     device_path: "{{ additional_disk_device_path }}"
-#     mount_path: /data
-#     filesystem_type: ext4
-#     mount_opts: defaults,nofail,noatime,nodiratime,_netdev
+#     partition_number: "{{ attached_data_disk_partition_number | default(1) }}"
+#     partition_label: "{{ attached_data_disk_partition_label | default('gpt') }}"
+#     partition_name: "{{ attached_data_disk_partition_name | default('data') }}"
+# 
+# - name: Format / Mount - attached volume
+#   ansible.builtin.import_playbook: mttjohnson.infra.volume_mount
+#   when:
+#     - attached_data_disk_type == "block"
+#     - attached_data_disk_mount | default(false) | bool
+#   vars:
+#     device_path: "{{ additional_disk_device_path }}"
+#     mount_path: "{{ attached_data_disk_mount_path | default('/data') }}"
+#     filesystem_type: "{{ attached_data_disk_mount_filesystem_type | default('ext4') }}"
+#     mount_opts: "{{ attached_data_disk_mount_opts | default('defaults,nofail,noatime,nodiratime,_netdev') }}"
 
 - name: System Configuration Playbook
   hosts: all
   any_errors_fatal: true
   gather_facts: true
   become: true
-
-  roles: []
 
   tasks:
     # ----- Basic Host Setup -----
