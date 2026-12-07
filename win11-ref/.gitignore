@@ -1,0 +1,15 @@
+# Install media and build artifacts never go into git
+*.iso
+/artifacts/
+
+# OpenTofu (also in tofu/.gitignore)
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+!*.auto.tfvars
+!*.tfvars.example
+
+# macOS hidden files
+.DS_Store
