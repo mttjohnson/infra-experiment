@@ -100,6 +100,7 @@ jsonencode({
   memory          = var.memory
   root_size       = var.root_disk_size
   image_os        = var.image_os
+  image_release   = var.image_release
   tag             = var.implementation_tag
   media           = var.install_media_volume
   attach_install  = var.attach_install_media
@@ -120,6 +121,7 @@ EOF
     CFG_MEMORY="$(jq -r .memory <<<"${SETTINGS_JSON}")"
     CFG_ROOT_SIZE="$(jq -r .root_size <<<"${SETTINGS_JSON}")"
     CFG_IMAGE_OS="$(jq -r .image_os <<<"${SETTINGS_JSON}")"
+    CFG_IMAGE_RELEASE="$(jq -r .image_release <<<"${SETTINGS_JSON}")"
     CFG_TAG="$(jq -r .tag <<<"${SETTINGS_JSON}")"
     CFG_MEDIA="$(jq -r .media <<<"${SETTINGS_JSON}")"
     CFG_ATTACH_INSTALL="$(jq -r .attach_install <<<"${SETTINGS_JSON}")"

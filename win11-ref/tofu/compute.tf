@@ -146,19 +146,20 @@ resource "incus_instance" "win11" {
 }
 
 # Pre-first-boot settings the provider cannot manage, then the first start.
-# Idempotent: re-running it on an existing instance only re-checks image.os.
+# Idempotent: re-running it on an existing instance only re-checks image.os/image.release.
 resource "terraform_data" "first_start" {
-  triggers_replace = [incus_instance.win11.name, var.image_os, var.pinned_uuid]
+  triggers_replace = [incus_instance.win11.name, var.image_os, var.image_release, var.pinned_uuid]
 
   provisioner "local-exec" {
     command = "${path.module}/../scripts/first-start.sh"
     environment = {
-      FS_REMOTE      = var.incus_remote
-      FS_PROJECT     = var.incus_project
-      FS_NAME        = incus_instance.win11.name
-      FS_TAG         = var.implementation_tag
-      FS_IMAGE_OS    = var.image_os
-      FS_PINNED_UUID = var.pinned_uuid == null ? "" : var.pinned_uuid
+      FS_REMOTE        = var.incus_remote
+      FS_PROJECT       = var.incus_project
+      FS_NAME          = incus_instance.win11.name
+      FS_TAG           = var.implementation_tag
+      FS_IMAGE_OS      = var.image_os
+      FS_IMAGE_RELEASE = var.image_release
+      FS_PINNED_UUID   = var.pinned_uuid == null ? "" : var.pinned_uuid
     }
   }
 }

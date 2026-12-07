@@ -51,23 +51,26 @@ and none of it applies here.
 | Secure Boot | `security.secureboot=true` | tofu |
 | TPM | `vtpm`: `type=tpm`, `path=/dev/tpm0` | tofu |
 | NIC | `eth0` on the managed DHCP network | tofu (network checked by a data source) |
-| `image.os` | `Windows 11` | `scripts/first-start.sh` (see below) |
+| `image.os` / `image.release` | `Windows` / `11` | `scripts/first-start.sh` (see below) |
 | Install media | `install`: `pool` + `source=win11-24h2-install`, no `boot.priority` | `attach_install_media` (default `true`) |
 | Agent media | `agent`: `source=agent:config` | `attach_agent_media` (default `false`) |
 | Tag | `user.managed-by=agent-win11-ref` | tofu |
 | Snapshot | `clean-install` (provider-managed) | `clean_install_snapshot` (default `false`) |
 
-### Why `image.os` (and a pinned UUID) are set by a script
+### Why `image.os`/`image.release` (and a pinned UUID) are set by a script
 
 The pinned provider (`lxc/incus` 1.2.1) rejects any instance config key
 starting with `image.` or `volatile.`. Incus itself rejects `image.*` keys in
-profiles. But `image.os` must start with "Windows" **before the first boot**
-for Incus to use its Windows VM handling. So:
+profiles. But `image.os` must say Windows **before the first boot** for Incus
+to use its Windows VM handling. It is exactly `Windows`, with the version in
+`image.release`: the server accepts any value containing "windows", but the
+Incus 7.7 client only resolves `incus shell` to `cmd.exe` on an exact match
+(see docs/ENVIRONMENT.md). So:
 
 1. tofu creates the VM **stopped** (`running = false`, then
    `ignore_changes = [running]`, so tofu never fights over power state);
 2. `terraform_data.first_start` runs [`scripts/first-start.sh`](scripts/first-start.sh),
-   which sets `image.os` (and `volatile.uuid` if `pinned_uuid` is set), then
+   which sets `image.os` and `image.release` (and `volatile.uuid` if `pinned_uuid` is set), then
    starts the VM.
 
 The provider treats both prefixes as computed, so this causes no drift
@@ -128,7 +131,7 @@ scraping. Run them from anywhere.
 | [`scripts/preflight.sh`](scripts/preflight.sh) `[--media-optional] [--skip-smoke]` | Before any apply | Only the smoke test: creates, starts and deletes the tagged empty VM `win11-ref-smoke` (Secure Boot + vTPM + NIC) |
 | [`scripts/verify-apply.sh`](scripts/verify-apply.sh) `[--expect-boot=cdrom\|disk] [--after-destroy]` | After every apply/destroy | No. Saves a VGA screenshot and a media fingerprint under `artifacts/` |
 | [`scripts/verify-windows.sh`](scripts/verify-windows.sh) `[--snapshot]` | After the agent is installed | No. Saves the Windows facts JSON under `artifacts/` |
-| [`scripts/first-start.sh`](scripts/first-start.sh) | Run by `tofu apply` | Sets `image.os`/`volatile.uuid` before the first boot; first start |
+| [`scripts/first-start.sh`](scripts/first-start.sh) | Run by `tofu apply` | Sets `image.os`/`image.release`/`volatile.uuid` before the first boot; first start |
 | [`scripts/boot-installer.sh`](scripts/boot-installer.sh) `[--force-stop] [--console]` | Recovery only | Starts the VM once from the install CD |
 
 Settings can be overridden the way tofu allows: `TF_VAR_*` for variables not

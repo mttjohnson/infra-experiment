@@ -44,11 +44,28 @@ else
     exit 1
 fi
 
-shell_out="$(printf 'echo SHELL-%s-OK\r\nexit\r\n' "MARKER" | timeout 60 incus shell "${target}" "${p[@]}" 2>&1 | tr -d '\r')"
+# Interactive shell. Incus 7.7's built-in `shell` alias is `exec @ARGS@ --
+# @LOGIN@`; the *client* turns @LOGIN@ into cmd.exe only when image.os is
+# exactly "windows" (case-insensitive), otherwise into `su -l`, which fails on
+# Windows with "Command not found". The server, by contrast, treats any image.os
+# containing "windows" as Windows. Test the real alias and plain cmd.
+shell_out="$(printf 'echo SHELL-%s-OK\r\nexit\r\n' "MARKER" \
+    | timeout 60 incus exec -T "${target}" "${p[@]}" -- cmd 2>&1 \
+    | tr -d '\r')"
 if grep -q 'SHELL-MARKER-OK' <<<"${shell_out}"; then
-    pass "incus shell opens cmd.exe (@LOGIN@)"
+    pass "interactive cmd.exe session works (incus exec ${target} -- cmd)"
 else
-    human "incus shell needs a TTY; run it by hand and confirm a cmd.exe prompt: incus shell ${target}"
+    fail "no interactive cmd.exe session over incus exec"
+    detail <<<"${shell_out}"
+fi
+login_out="$(printf 'echo LOGIN-%s-OK\r\nexit\r\n' "MARKER" \
+    | timeout 60 incus shell "${target}" -T "${p[@]}" 2>&1 \
+    | tr -d '\r')"
+if grep -q 'LOGIN-MARKER-OK' <<<"${login_out}"; then
+    pass "incus shell ${target} opens cmd.exe"
+else
+    fail "incus shell ${target} fails; image.os is '$(jq -r '.config["image.os"]' <<<"$(instance_json)")' (the 7.7 client needs exactly 'Windows')"
+    detail <<<"${login_out}"
 fi
 
 state="$(iq "/1.0/instances/${CFG_NAME}/state")"
@@ -68,7 +85,7 @@ if [[ -n "${dhcp_ip}" ]]; then
 else
     fail "no IPv4 address from ${CFG_NETWORK} (${net_cidr}); got: ${ipv4s:-none}"
 fi
-info "incus list: $(incus list "${target}" "${p[@]}" -c n4 --format csv 2>/dev/null | head -1)"
+info "incus list: $(incus list "${CFG_REMOTE}:" "${p[@]}" -c n4 --format csv "name=^${CFG_NAME}$" 2>/dev/null | head -1)"
 
 # ---------------------------------------------------------------------------
 section "Windows facts"
@@ -90,6 +107,8 @@ $pnp = @(Get-PnpDevice -PresentOnly)
   tpm            = Try-Get { Get-Tpm | Select-Object TpmPresent, TpmReady, TpmEnabled, TpmActivated, ManufacturerIdTxt }
   problem_devs   = @($pnp | Where-Object Status -ne 'OK' | Select-Object FriendlyName, Class, Status, InstanceId)
   virtio_devs    = @($pnp | Where-Object InstanceId -like 'PCI\VEN_1AF4*' | Select-Object FriendlyName, Class, Status, Service, InstanceId)
+  fwcfg_dev      = Try-Get { Get-PnpDevice -InstanceId 'ACPI\QEMU0002\*' | Select-Object FriendlyName, Class, Status, InstanceId, @{n='Problem'; e={ [string]$_.Problem }} }
+  fwcfg_log      = Try-Get { $l = "$env:WINDIR\Setup\Scripts\fwcfg-install.log"; if (Test-Path $l) { (Get-Content $l -Raw).Trim() } else { $null } }
   viosock_svcs   = @(Get-Service -Name VirtioSocket, VirtioSocketWSP -ErrorAction SilentlyContinue | Select-Object Name, Status, StartType)
   net_adapters   = @(Get-NetAdapter | Select-Object Name, InterfaceDescription, Status, MacAddress)
   agent_svc      = Try-Get { Get-Service -Name Incus-Agent | Select-Object Name, Status, StartType }
@@ -129,12 +148,35 @@ expect_eq "Secure Boot (Confirm-SecureBootUEFI)" "true" "$(f '.secure_boot | tos
 expect_eq "TPM present" "true" "$(f '.tpm.TpmPresent | tostring')"
 expect_eq "TPM ready" "true" "$(f '.tpm.TpmReady | tostring')"
 
-nprob="$(f '.problem_devs | length')"
+# ACPI\QEMU0002 is QEMU's fw_cfg device (hidden in Device Manager by QEMU's
+# ACPI _STA). distrobuilder doesn't inject virtio-win's fwcfg driver;
+# PREPARE-INSTALL-MEDIA.md step 8b adds it, recorded as fwcfg=yes in the media
+# description. A driverless fw_cfg device fails on such media, and is only a
+# warning on older media (fwcfg token absent or "no").
+media_fwcfg="$(media_json | media_meta_json | jq -r '.fwcfg // "missing"')"
+FWCFG_JQ='(.InstanceId | startswith("ACPI\\QEMU0002\\"))'
+devs='(.problem_devs | if type=="object" then [.] else . end)'
+nprob="$(f "[${devs}[] | select(${FWCFG_JQ} | not)] | length")"
+nfwcfg="$(f "[${devs}[] | select(${FWCFG_JQ})] | length")"
 if ((nprob == 0)); then
-    pass "no devices with problems (Get-PnpDevice -PresentOnly, Status != OK)"
+    pass "no devices with problems, other than fw_cfg (checked next)"
 else
     fail "${nprob} device(s) with problems"
-    f '.problem_devs[] | "\(.Status)  \(.Class)  \(.FriendlyName)  \(.InstanceId)"' | detail
+    f "${devs}[] | select(${FWCFG_JQ} | not) | \"\\(.Status)  \\(.Class)  \\(.FriendlyName)  \\(.InstanceId)\"" | detail
+fi
+fwcfg_dev="$(f '.fwcfg_dev | if type=="array" then first else . end | select(. != null) | "\(.Status) \(.FriendlyName // "(no name)") [\(.Problem)]"')"
+if [[ "${fwcfg_dev}" == OK* ]] && ((nfwcfg == 0)); then
+    pass "QEMU fw_cfg driver installed: ${fwcfg_dev}"
+elif [[ "${media_fwcfg}" == "yes" ]]; then
+    fail "QEMU fw_cfg device has no working driver (${fwcfg_dev:-not found}), but the media has fwcfg=yes: see PREPARE-INSTALL-MEDIA.md step 8b troubleshooting"
+else
+    warn "QEMU fw_cfg device has no driver (${fwcfg_dev:-not found}); media fwcfg=${media_fwcfg} (built without step 8b). Harmless; fix: pnputil fallback in PREPARE-INSTALL-MEDIA.md step 8b"
+fi
+fwcfg_log="$(f '.fwcfg_log | if type=="object" then "error: \(.error)" else (. // "") end')"
+if [[ -n "${fwcfg_log}" ]]; then
+    info "SetupComplete fwcfg-install.log: $(grep -E 'installed on device|Failed|error' <<<"${fwcfg_log}" | head -2 | tr '\n' ' ')"
+else
+    info "SetupComplete fwcfg-install.log: none (SetupComplete.cmd didn't run, or media without step 8b)"
 fi
 
 f '.virtio_devs[] | "\(.Status)  \(.Service // "-")  \(.FriendlyName)"' | detail
@@ -195,7 +237,13 @@ case "${lic}" in
     *) info "activation: not activated, LicenseStatus=${lic} (expected for the test instance)" ;;
 esac
 info "BitLocker: $(f '.bitlocker | if .error then "unavailable (\(.error))" else "VolumeStatus=\(.VolumeStatus) ProtectionStatus=\(.ProtectionStatus) \(.EncryptionPercentage)%" end')"
-info "Media Feature Pack: $(f '.media_pack | if type=="object" and .error then "unknown (\(.error))" elif length==0 then "no capability listed" else (map("\(.Name)=\(.State)") | join(", ")) end')"
+# State is the DISM PackageFeatureState enum, serialized as a number.
+info "Media Feature Pack: $(f '.media_pack
+  | if type=="object" and has("error") then "unknown (\(.error))"
+    else (if type=="object" then [.] else . end)
+      | if length==0 then "no capability listed"
+        else map("\(.Name)=\(if (.State|type)=="number" then (["NotPresent","UninstallPending","Staged","Removed","Installed","InstallPending","Superseded","PartiallyInstalled"][.State] // .State) else .State end)") | join(", ") end
+    end')"
 
 if ((WANT_SNAPSHOT)); then
     section "Snapshot"

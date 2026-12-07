@@ -97,7 +97,12 @@ expect_eq "limits.cpu" "${CFG_VCPU}" "$(c limits.cpu)"
 expect_eq "limits.memory" "${CFG_MEMORY}" "$(c limits.memory)"
 expect_eq "security.secureboot" "true" "$(c security.secureboot)"
 expect_eq "image.os" "${CFG_IMAGE_OS}" "$(c image.os)"
-[[ "$(c image.os)" == Windows* ]] && pass "image.os starts with 'Windows'" || fail "image.os does not start with 'Windows'"
+expect_eq "image.release" "${CFG_IMAGE_RELEASE}" "$(c image.release)"
+if [[ "$(c image.os | tr '[:upper:]' '[:lower:]')" == "windows" ]]; then
+    pass "image.os is exactly 'Windows' (server Windows handling + client incus shell)"
+else
+    fail "image.os must be exactly 'Windows'; the Incus 7.7 client's incus shell needs an exact match"
+fi
 if [[ -n "${CFG_PINNED_UUID}" ]]; then
     expect_eq "volatile.uuid (pinned)" "${CFG_PINNED_UUID,,}" "$(c volatile.uuid | tr 'A-Z' 'a-z')"
 fi

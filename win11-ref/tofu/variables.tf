@@ -51,12 +51,23 @@ variable "root_disk_size" {
 
 variable "image_os" {
   type        = string
-  description = "image.os config key, set by scripts/first-start.sh before the first boot. Incus applies Windows-specific VM handling when this starts with \"Windows\"."
-  default     = "Windows 11"
+  description = "image.os config key, set by scripts/first-start.sh before the first boot. Must be exactly \"Windows\" (any case): the server applies its Windows VM handling to any value containing \"windows\", but the Incus 7.7 client only resolves `incus shell` (@LOGIN@) to cmd.exe on an exact match. The version goes in image_release."
+  default     = "Windows"
 
   validation {
-    condition     = startswith(var.image_os, "Windows")
-    error_message = "image_os must start with \"Windows\" so Incus treats the guest as Windows."
+    condition     = lower(var.image_os) == "windows"
+    error_message = "image_os must be exactly \"Windows\" (put the version in image_release); otherwise `incus shell` runs `su -l` and fails on Incus 7.7."
+  }
+}
+
+variable "image_release" {
+  type        = string
+  description = "image.release config key (the Windows version), set by scripts/first-start.sh alongside image.os."
+  default     = "11"
+
+  validation {
+    condition     = length(trimspace(var.image_release)) > 0
+    error_message = "image_release must not be empty."
   }
 }
 

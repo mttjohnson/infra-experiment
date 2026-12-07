@@ -6,9 +6,10 @@
 #
 #   scripts/first-start.sh
 #
-# - image.os: must start with "Windows" *before the first boot* so Incus uses
-#   its Windows VM handling (provider 1.2.1 rejects image.* keys; Incus rejects
-#   them in profiles).
+# - image.os=Windows and image.release=<version>: set *before the first boot*
+#   so Incus uses its Windows VM handling (provider 1.2.1 rejects image.* keys;
+#   Incus rejects them in profiles). image.os must be exactly "Windows" for the
+#   7.7 client's `incus shell` (see docs/ENVIRONMENT.md).
 # - volatile.uuid (optional, FS_PINNED_UUID): only set on a never-started VM.
 # - Starts the VM only if it has never been started; otherwise power state is
 #   left alone.
@@ -20,10 +21,11 @@ if [[ -z "${FS_NAME:-}" ]]; then
     set -e
     load_settings
     FS_REMOTE="${CFG_REMOTE}" FS_PROJECT="${CFG_PROJECT}" FS_NAME="${CFG_NAME}"
-    FS_TAG="${CFG_TAG}" FS_IMAGE_OS="${CFG_IMAGE_OS}" FS_PINNED_UUID="${CFG_PINNED_UUID}"
+    FS_TAG="${CFG_TAG}" FS_IMAGE_OS="${CFG_IMAGE_OS}" FS_IMAGE_RELEASE="${CFG_IMAGE_RELEASE}"
+    FS_PINNED_UUID="${CFG_PINNED_UUID}"
 fi
 
-: "${FS_REMOTE:?}" "${FS_PROJECT:?}" "${FS_NAME:?}" "${FS_TAG:?}" "${FS_IMAGE_OS:?}"
+: "${FS_REMOTE:?}" "${FS_PROJECT:?}" "${FS_NAME:?}" "${FS_TAG:?}" "${FS_IMAGE_OS:?}" "${FS_IMAGE_RELEASE:?}"
 FS_PINNED_UUID="${FS_PINNED_UUID:-}"
 target="${FS_REMOTE}:${FS_NAME}"
 p=(--project "${FS_PROJECT}")
@@ -41,16 +43,19 @@ status="$(jq -r .status <<<"${inst}")"
 never_started=0
 [[ -z "$(jq -r '.config["volatile.last_state.power"] // ""' <<<"${inst}")" ]] && never_started=1
 
-cur_os="$(jq -r '.config["image.os"] // ""' <<<"${inst}")"
-if [[ "${cur_os}" != "${FS_IMAGE_OS}" ]]; then
-    incus config set "${target}" "${p[@]}" image.os="${FS_IMAGE_OS}"
-    log "set image.os='${FS_IMAGE_OS}' (was '${cur_os}')"
-    if ((!never_started)) && [[ "${status}" == "Running" ]]; then
-        log "WARNING: VM was already running; image.os takes effect at the next start"
+for kv in "image.os=${FS_IMAGE_OS}" "image.release=${FS_IMAGE_RELEASE}"; do
+    key="${kv%%=*}" want="${kv#*=}"
+    cur="$(jq -r --arg k "${key}" '.config[$k] // ""' <<<"${inst}")"
+    if [[ "${cur}" != "${want}" ]]; then
+        incus config set "${target}" "${p[@]}" "${key}=${want}"
+        log "set ${key}='${want}' (was '${cur}')"
+        if ((!never_started)) && [[ "${status}" == "Running" ]]; then
+            log "note: VM already running; the server reads ${key} at the next start"
+        fi
+    else
+        log "${key} already '${want}'"
     fi
-else
-    log "image.os already '${FS_IMAGE_OS}'"
-fi
+done
 
 if [[ -n "${FS_PINNED_UUID}" ]]; then
     cur_uuid="$(jq -r '.config["volatile.uuid"] // ""' <<<"${inst}")"

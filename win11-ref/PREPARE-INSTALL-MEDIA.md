@@ -29,6 +29,13 @@ into both `boot.wim` (the installer) and every image in `install.wim` (the
 installed OS), and writes a new UEFI-bootable ISO. With the drivers in place,
 Windows Setup sees the VirtIO SCSI disk and network without a driver disk.
 
+distrobuilder 3.4.0 only knows those ten drivers (each one is hard-coded in its
+source). The **QEMU fw_cfg driver** (`fwcfg`) isn't one of them, so step 8b
+adds it after the repack. Without it, Windows has a hidden device
+(`ACPI\QEMU0002`, code 28, "drivers not installed") that only shows in Device
+Manager under *View → Show hidden devices*. It's harmless, but a reference
+install should have no driverless devices.
+
 distrobuilder **does not run in an Incus container**: it needs loop mounts
 (UDF and ISO9660) and an overlay filesystem, which an unprivileged container
 can't do. So the build runs in a **disposable VM**, which is deleted at the end.
@@ -188,7 +195,7 @@ The hash must equal `SRC_SHA256`.
 ## 8. Repack (tediously tested by a human to ensure trusted results)
 
 Download the pinned VirtIO ISO, verify it, and check that it carries viosock
-for Windows 11 x64:
+and fwcfg for Windows 11 x64:
 
 ```sh
 incus exec "$BUILD_REMOTE:$BUILD_VM" --env URL="$VIRTIO_URL" --env SHA="$VIRTIO_SHA256" -- bash -euxo pipefail -c '
@@ -196,6 +203,7 @@ incus exec "$BUILD_REMOTE:$BUILD_VM" --env URL="$VIRTIO_URL" --env SHA="$VIRTIO_
   echo "$SHA  /root/build/virtio-win.iso" | sha256sum -c -
   mkdir -p /mnt/virtio && mount -o loop,ro /root/build/virtio-win.iso /mnt/virtio
   ls /mnt/virtio/viosock/w11/amd64/
+  ls /mnt/virtio/fwcfg/w11/amd64/
   umount /mnt/virtio
 '
 ```
@@ -222,10 +230,90 @@ date
 - `--drivers`: the pinned VirtIO ISO, so distrobuilder doesn't download
   `latest-virtio`.
 
+## 8b. Add the QEMU fw_cfg driver (not dry-run tested)
+
+This unpacks the repacked ISO, adds two things under `sources/$OEM$`, and
+rebuilds the ISO with **the same `genisoimage` arguments distrobuilder 3.4.0
+uses** (`distrobuilder/main_repack-windows.go`):
+
+| Added to the ISO | Ends up in the installed Windows as | Why |
+|---|---|---|
+| `sources/$OEM$/$1/Program Files/Virtio-Win/fwcfg/fwcfg.{inf,cat,sys}` | `C:\Program Files\Virtio-Win\fwcfg\` | Setup copies `$OEM$\$1` to the system drive. Same folder as the other VirtIO drivers. |
+| `sources/$OEM$/$$/Setup/Scripts/SetupComplete.cmd` | `C:\Windows\Setup\Scripts\SetupComplete.cmd` | Setup copies `$OEM$\$$` to `%WINDIR%` and runs `SetupComplete.cmd` once, as SYSTEM, at the end of setup, before the first sign-in. It installs the driver with `pnputil` and logs to `C:\Windows\Setup\Scripts\fwcfg-install.log`. |
+
+Neither needs an answer file, and nothing else on the ISO changes. The driver
+is the pinned VirtIO ISO's `fwcfg/w11/amd64` build (`fwcfg.inf` matches
+`ACPI\QEMU0002`, "QEMU FwCfg Device", class *System*). The `.pdb` debug
+symbols are left out.
+
+It needs about twice the ISO's size in free space (a copy of the ISO tree,
+plus the new ISO), so it deletes distrobuilder's cache first:
+
+```sh
+incus exec "$BUILD_REMOTE:$BUILD_VM" --env OUT="$OUT_ISO" -- bash -euo pipefail -c '
+  cd /root/build
+  rm -rf cache
+  df -h /root/build
+
+  # 1. Unpack the repacked ISO into a writable tree
+  mkdir -p /mnt/out /mnt/virtio stage
+  mount -t udf -o loop,ro "out/$OUT" /mnt/out
+  rsync -a /mnt/out/ stage/
+  umount /mnt/out
+  chmod -R u+w stage
+
+  # 2. Add the driver files and SetupComplete.cmd under sources/$OEM$
+  oem="stage/sources/\$OEM\$"
+  mkdir -p "$oem/\$1/Program Files/Virtio-Win/fwcfg" "$oem/\$\$/Setup/Scripts"
+  mount -o loop,ro virtio-win.iso /mnt/virtio
+  cp /mnt/virtio/fwcfg/w11/amd64/fwcfg.inf /mnt/virtio/fwcfg/w11/amd64/fwcfg.cat \
+     /mnt/virtio/fwcfg/w11/amd64/fwcfg.sys "$oem/\$1/Program Files/Virtio-Win/fwcfg/"
+  umount /mnt/virtio
+  test ! -e "$oem/\$\$/Setup/Scripts/SetupComplete.cmd"   # never overwrite one already on the media
+  printf "%s\r\n" \
+    "@echo off" \
+    "rem Added by PREPARE-INSTALL-MEDIA.md step 8b: QEMU fw_cfg driver (ACPI\\QEMU0002)" \
+    "pnputil /add-driver \"%SystemDrive%\\Program Files\\Virtio-Win\\fwcfg\\fwcfg.inf\" /install > \"%WINDIR%\\Setup\\Scripts\\fwcfg-install.log\" 2>&1" \
+    "exit /b 0" \
+    > "$oem/\$\$/Setup/Scripts/SetupComplete.cmd"
+  find "$oem" -type f -exec ls -l {} +
+  cat "$oem/\$\$/Setup/Scripts/SetupComplete.cmd"
+
+  # 3. Rebuild the ISO with the genisoimage arguments of distrobuilder 3.4.0
+  genisoimage -l -iso-level 4 -no-emul-boot \
+    -b boot/etfsboot.com -boot-load-seg 0 -boot-load-size 8 -eltorito-alt-boot \
+    --allow-limited-size -no-emul-boot \
+    -e efi/microsoft/boot/efisys.bin -boot-load-size 1 -udf \
+    -o "out/$OUT.fwcfg" stage 2>&1 | tail -5
+  mv "out/$OUT.fwcfg" "out/$OUT"
+  rm -rf stage
+
+  # 4. Check: both El Torito boot entries present, files on the new ISO
+  isoinfo -d -i "out/$OUT" | grep -i -E "el torito|bootoff|platform" || true
+  mount -t udf -o loop,ro "out/$OUT" /mnt/out
+  ls -l "/mnt/out/sources/\$OEM\$/\$1/Program Files/Virtio-Win/fwcfg/" \
+        "/mnt/out/sources/\$OEM\$/\$\$/Setup/Scripts/"
+  umount /mnt/out
+'
+```
+
+- **`test ! -e ... SetupComplete.cmd`** stops the step if the media already
+  has a `SetupComplete.cmd` (stock Microsoft ISOs don't). Merge by hand in that
+  case.
+- **After installing from this media**, `C:\Windows\Setup\Scripts\fwcfg-install.log`
+  shows the `pnputil` result, and Device Manager → *System devices* lists
+  **QEMU FwCfg Device** (with *View → Show hidden devices* on).
+- **Fallback** if `SetupComplete.cmd` didn't run: the driver files are already
+  in `C:\Program Files\Virtio-Win\fwcfg\`. In an Administrator PowerShell:
+
+  ```powershell
+  pnputil /add-driver "C:\Program Files\Virtio-Win\fwcfg\fwcfg.inf" /install
+  ```
+
 ## 9. Artifact set (tediously tested by a human to ensure trusted results)
 
-Record whether viosock went in, then write the manifest, the one-line volume
-description and `SHA256SUMS`. All of this runs in the build VM.
+Record whether viosock and fwcfg went in, then write the manifest, the
+one-line volume description and `SHA256SUMS`. All of this runs in the build VM.
 
 ```sh
 incus exec "$BUILD_REMOTE:$BUILD_VM" \
@@ -242,6 +330,10 @@ incus exec "$BUILD_REMOTE:$BUILD_VM" \
   if [ -n "$idx" ] && wimlib-imagex dir /mnt/out/sources/install.wim "$idx" --path="/Program Files/Virtio-Win/viosock" >/dev/null 2>&1 \
      && ! grep -q "driver=viosock.*Skipping" repack.log; then viosock=yes; fi
   editions=$(wimlib-imagex info /mnt/out/sources/install.wim | sed -n "s/^Name: *//p" | paste -sd ";" -)
+  # fwcfg: added by step 8b?
+  fwcfg=no
+  if [ -f "/mnt/out/sources/\$OEM\$/\$1/Program Files/Virtio-Win/fwcfg/fwcfg.inf" ] \
+     && grep -q fwcfg "/mnt/out/sources/\$OEM\$/\$\$/Setup/Scripts/SetupComplete.cmd" 2>/dev/null; then fwcfg=yes; fi
   umount /mnt/out
 
   src_sha=$(sha256sum "../src/$SRC" | cut -d" " -f1)
@@ -262,11 +354,12 @@ virtio_win_version:     $VV
 virtio_win_url:         $VURL
 virtio_win_sha256:      $vio_sha
 viosock_included:       $viosock (Education N image index ${idx:-not found})
+fwcfg_included:         $fwcfg (step 8b: sources/\$OEM\$ + SetupComplete.cmd, fwcfg/w11/amd64 from virtio-win $VV)
 editions:               $editions
 build_image:            $IMG
-command:                distrobuilder repack-windows --windows-version=w11 --windows-arch=amd64 --drivers=/root/build/virtio-win.iso --cache-dir=/root/build/cache src/$SRC out/$OUT
+command:                distrobuilder repack-windows --windows-version=w11 --windows-arch=amd64 --drivers=/root/build/virtio-win.iso --cache-dir=/root/build/cache src/$SRC out/$OUT; then PREPARE-INSTALL-MEDIA.md step 8b (fwcfg)
 EOF
-  printf "%s\n" "win11-$OUT_VERSION consumer x64 + virtio sha256=$out_sha size=$out_size distrobuilder=$dbv virtio-win=$VV viosock=$viosock built=$DATE" \
+  printf "%s\n" "win11-$OUT_VERSION consumer x64 + virtio sha256=$out_sha size=$out_size distrobuilder=$dbv virtio-win=$VV viosock=$viosock fwcfg=$fwcfg built=$DATE" \
     > "$OUT_BASE.description.txt"
   sha256sum "$OUT" "$OUT_BASE.manifest.txt" "$OUT_BASE.description.txt" repack.log > SHA256SUMS
   cat "$OUT_BASE.manifest.txt"
@@ -278,7 +371,7 @@ The artifact set is these five files. The ISO is **not** wrapped in a tarball.
 | File | |
 |---|---|
 | `<OUT_BASE>.incus.iso` | the repacked ISO |
-| `<OUT_BASE>.manifest.txt` | provenance: hashes, size in bytes, versions, viosock, command, image, date |
+| `<OUT_BASE>.manifest.txt` | provenance: hashes, size in bytes, versions, viosock, fwcfg, command, image, date |
 | `<OUT_BASE>.description.txt` | the one-line volume description used in step 13 |
 | `repack.log` | full distrobuilder output |
 | `SHA256SUMS` | checksums of the above |
@@ -343,6 +436,7 @@ The agent's preflight parses these tokens from the description:
 | `distrobuilder=` | distrobuilder version used |
 | `virtio-win=` | VirtIO driver ISO version |
 | `viosock=` | `yes`/`no`: viosock found in the Education N image |
+| `fwcfg=` | `yes`/`no`: step 8b added the fw_cfg driver. Media built before 2026-12-07 don't have this token. |
 | `built=` | build date (UTC, `yyyymmdd`) |
 
 Check the import:
@@ -373,6 +467,9 @@ ISO file in the archive stays the primary artifact.
 | `Skipping driver not supported by Windows version` for `viosock` in `repack.log` | The VirtIO ISO has no `viosock/w11/amd64`. Use a VirtIO version that has it; `viosock=no` in the manifest means the agent needs the manual viosock install in INSTALL-WINDOWS.md. |
 | Import to a **ZFS** pool fails on the large ISO | Check free space (`incus storage info $TARGET_REMOTE:$TARGET_POOL`) and the pool's `volume.size` default (`incus storage get ... volume.size`). If it persists, import into a `dir` pool and set `storage_pool`/the ISO pool accordingly. |
 | `No space left on device` in the build VM | The build needs roughly 3× the ISO size (source + extracted overlay + output). Delete the VM and recreate it with a larger `root,size=`. |
+| Step 8b: `No space left on device` | The tree copy plus the new ISO need about twice the ISO size. Check `df -h /root/build`; delete `/root/build/cache` (step 8b does) or grow the build VM's root disk. |
+| Step 8b stops at `test ! -e ... SetupComplete.cmd` | The source media already has a `SetupComplete.cmd`. Append the `pnputil` line to it instead of replacing it. |
+| After install: `ACPI\QEMU0002` still has no driver | Read `C:\Windows\Setup\Scripts\fwcfg-install.log`. No log means `SetupComplete.cmd` didn't run (it's skipped on upgrades and with OEM product keys); use the `pnputil` fallback in step 8b. |
 | `Custom ISO volume config cannot be changed` | You tried `incus storage volume set ... user.x=y` on the ISO volume. Use `--property description=...` (step 13). |
 
 ---
@@ -391,7 +488,9 @@ ZFS pool, managed bridge with NAT), using these commands verbatim with
 | 8. VirtIO download | ✅ Pinned URL reachable. `virtio-win-0.1.302.iso`: 877,373,440 bytes, SHA-256 `303f7ae4…949d` (now `VIRTIO_SHA256`). The upstream `CHECKSUM` file only covers the RPMs, so this hash is pinned from first download. All 10 driver directories distrobuilder 3.4.0 injects have a `w11/amd64` build, including `viosock` (DriverVer 100.103.104.30200, with `viosockwspsvc.exe`). |
 | 9. Edition-index parsing | ✅ The `awk`/`sed` snippet checked against sample `wimlib-imagex info` output. |
 | 12. Tear down | ✅ Tag checked, VM deleted, no `winmedia-*` left; the cached Ubuntu image was deleted too. |
-| 4, 7, 8 (repack), 9–11, 13 | **Not dry-run tested**: they need the Windows ISO. |
+| 8b. fwcfg source files | ✅ (2026-12-07, read from the pinned ISO by HTTP range requests, no full download) `fwcfg/w11/amd64/` has `fwcfg.inf` (1,899 B), `fwcfg.cat`, `fwcfg.sys`, `fwcfg.pdb`. `fwcfg.inf`: `ACPI\QEMU0002`, "QEMU FwCfg Device", class *System*, DriverVer `07/22/2026,100.103.104.30200`. The `genisoimage` arguments were copied from distrobuilder v3.4.0 `main_repack-windows.go`. |
+| 8b. On the installed reference VM | ✅ (2026-12-07) Step 8b's staging commands (run verbatim on fake mounts) produced the `$OEM$` tree; its `fwcfg.{inf,cat,sys}` and `SetupComplete.cmd` (242 bytes, CRLF) were copied to the paths Setup would use (`C:\Program Files\Virtio-Win\fwcfg\`, `C:\Windows\Setup\Scripts\`) and `SetupComplete.cmd` was run as `nt authority\system` (as Setup runs it). Log: `Driver package added successfully. Published Name: oem3.inf. Driver package installed on device: ACPI\QEMU0002\...`. Result: **QEMU FwCfg Device**, Status OK, class *System*, driver 100.103.104.30200, signer *Microsoft Windows Hardware Compatibility Publisher*, `FwCfg` service running; no problem devices left; `verify-windows.sh` 0 warnings. The device stays hidden in Device Manager (QEMU's ACPI `_STA`). |
+| 4, 7, 8 (repack), 8b (the ISO rebuild), 9–11, 13 | **Not dry-run tested**: they need the Windows ISO. Whether Setup itself copies `sources/$OEM$` and runs `SetupComplete.cmd` without an answer file is **(unverified)** on this media; the commands it runs are tested (row above). Check `fwcfg-install.log` after the next install. |
 
 **viosock expectation:** distrobuilder 3.4.0 has a viosock driver template
 (driver store entries plus the `VirtioSocketWSP` auto-start service), and

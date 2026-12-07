@@ -125,6 +125,14 @@ if mj="$(media_json)"; then
         val="$(jq -r --arg k "${key}" '.[$k] // ""' <<<"${meta}")"
         if [[ -n "${val}" ]]; then pass "metadata ${key}=${val}"; else media_problem "metadata '${key}=' missing from the volume description"; fi
     done
+    # The QEMU fw_cfg driver isn't injected by distrobuilder; PREPARE-INSTALL-MEDIA.md
+    # step 8b adds it. Without it Windows has a driverless (hidden) ACPI\QEMU0002 device.
+    fwcfg="$(jq -r '.fwcfg // ""' <<<"${meta}")"
+    if [[ "${fwcfg}" == "yes" ]]; then
+        pass "metadata fwcfg=yes (QEMU fw_cfg driver added by step 8b)"
+    else
+        media_problem "metadata fwcfg=yes required, got '${fwcfg:-missing}': media built without PREPARE-INSTALL-MEDIA.md step 8b"
+    fi
     meta_size="$(jq -r '.size // ""' <<<"${meta}")"
     if [[ -n "${meta_size}" && "${meta_size}" == "${vol_size}" ]]; then
         pass "volume size ${vol_size} bytes matches the manifest size"
@@ -145,8 +153,9 @@ What the media owner needs to do (PREPARE-INSTALL-MEDIA.md, step 13):
   incus storage volume import "${CFG_REMOTE}:${CFG_POOL}" <artifact>.incus.iso ${CFG_MEDIA} --type=iso
   incus storage volume set "${CFG_REMOTE}:${CFG_POOL}" ${CFG_MEDIA} --property \\
     description="\$(cat <artifact>.description.txt)"
-The description must contain: sha256= size= distrobuilder= virtio-win= viosock= built=
-and size= must equal the ISO size in bytes. Then tell the agent the import is done.
+The description must contain: sha256= size= distrobuilder= virtio-win= viosock= fwcfg=yes built=
+and size= must equal the ISO size in bytes. fwcfg=yes means the media was built with
+step 8b (QEMU fw_cfg driver). Then tell the agent the import is done.
 EOF
 fi
 
@@ -172,7 +181,7 @@ else
     smoke_log="$(mktemp)"
     {
         incus init "${CFG_REMOTE}:${SMOKE}" --project "${CFG_PROJECT}" --empty --vm --no-profiles \
-            -c "user.managed-by=${CFG_TAG}" -c security.secureboot=true -c "image.os=${CFG_IMAGE_OS}" \
+            -c "user.managed-by=${CFG_TAG}" -c security.secureboot=true -c "image.os=${CFG_IMAGE_OS}" -c "image.release=${CFG_IMAGE_RELEASE}" \
             -c limits.cpu=1 -c limits.memory=1GiB \
             -s "${CFG_POOL}" -d root,size=1GiB &&
             incus config device add "${CFG_REMOTE}:${SMOKE}" --project "${CFG_PROJECT}" vtpm tpm path=/dev/tpm0 &&

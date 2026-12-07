@@ -24,9 +24,9 @@ and records the results here:
 
 | Check | Result |
 |---|---|
-| Preflight (incl. media metadata, smoke test) | *pending: run after the media import* |
-| Lifecycle tests (apply, media toggle, destroy, re-apply) | *pending* |
-| Firmware started the install CD | *pending* |
+| Preflight (incl. media metadata, smoke test) | PASS |
+| Lifecycle tests (apply, media toggle, destroy, re-apply) | PASS |
+| Firmware started the install CD | PASS |
 | VGA screenshot | *pending* |
 
 The VM is left **running at the installer** for you.
@@ -51,7 +51,10 @@ screen), close the viewer and run the same command again. Restarting is safe
 until Windows Setup starts copying files.
 
 To just look at the screen without restarting:
-`incus console <remote>:win11-ref --type=vga`.
+
+```sh
+incus console <remote>:win11-ref --type=vga
+```
 
 ## 3. Setup
 
@@ -97,10 +100,24 @@ treat them as **(unverified)** and record below which one worked.
   3. **Shift+F10**, then `start ms-cxh:localonly` opens a local-account dialog
      (reported on 2025 builds; also being removed).
 
-Record: *method that worked on this build: … (date …, build …)*
+Record: *method that worked on this build: **Sign-in options → Domain join
+instead** (2026-12-06, Windows 11 Education N, 24H2 media). It asked for a
+user name, a password and three security questions, then the privacy screens.
+No network screen appeared: the VirtIO NIC driver from the repacked media had
+the VM online during OOBE (DHCP address on the bridge), so options 2 and 3
+weren't needed.*
+
+**"Something went wrong ... OOBEREGION" (Skip / Try again)** can appear on the
+region page. It's a known Windows OOBE glitch, not caused by this setup (seen
+2026-12-06). Click **Try again** once; if it repeats, **Skip**. The region then
+comes from the language choice at the start of setup; change it later in
+Settings → Time & language → Language & region. Skip any similar
+`OOBE<PAGE>` errors that follow the same way. If OOBE loops, **Shift+F10** →
+`shutdown /r /t 0` restarts OOBE without losing the install.
 
 Privacy screens: choose what you like; nothing in this implementation depends
-on them. Continue to the desktop.
+on them. After them, OOBE may reboot and install updates before the sign-in
+screen. Sign in to reach the desktop.
 
 ## 5. Hand back to the agent: swap the media
 
@@ -129,13 +146,52 @@ puts in the OS (Administrator PowerShell):
 pnputil /add-driver "C:\Program Files\Virtio-Win\viosock\viosock.inf" /install
 ```
 
-**Install the agent.** A CD labelled **`incus-agent`** is now present. In an
-**Administrator** PowerShell (replace `E:` with that drive's letter):
+**Check the QEMU fw_cfg driver.** This device is **hidden** in Device Manager
+even when its driver works (QEMU marks it that way). Turn on **View → Show
+hidden devices**, then under *System devices* look for **QEMU FwCfg Device**
+with no warning sign. The media adds this driver at the end of setup
+(PREPARE-INSTALL-MEDIA.md step 8b; the volume description says `fwcfg=yes`).
+
+If it's missing, or there's an unnamed device with a warning sign, install it
+from the copy on disk (Administrator PowerShell):
 
 ```powershell
-Set-ExecutionPolicy -Scope Process Bypass -Force
-& 'E:\install.ps1'
+pnputil /add-driver "C:\Program Files\Virtio-Win\fwcfg\fwcfg.inf" /install
 ```
+
+`C:\Windows\Setup\Scripts\fwcfg-install.log` shows what happened during setup.
+
+**Install the agent.** A CD labelled **`incus-agent`** is now attached. Every
+code block below is **one command**: paste it, press Enter, then go on to the
+next block.
+
+1. Open PowerShell **as Administrator** (Start → type `powershell` →
+   *Run as administrator*).
+2. Allow scripts for this PowerShell window only:
+
+   ```powershell
+   Set-ExecutionPolicy -Scope Process Bypass -Force
+   ```
+
+3. Find the CD's drive letter. This prints a single letter, for example `D`:
+
+   ```powershell
+   (Get-Volume -FileSystemLabel incus-agent).DriveLetter
+   ```
+
+   If it prints nothing, open File Explorer → *This PC* and read the letter
+   next to the **incus-agent** CD instead.
+4. Run the installer from that drive. This command looks the letter up by
+   itself, so it needs no editing:
+
+   ```powershell
+   & "$((Get-Volume -FileSystemLabel incus-agent).DriveLetter):\install.ps1"
+   ```
+
+   Or type the letter yourself, for example for drive `D`:
+   `& 'D:\install.ps1'`
+   (2026-12-06: the CD was `D:`. The auto-lookup in steps 3–4 is
+   **(unverified)**.)
 
 What it does (Incus 7.7's own installer, not part of this repo):
 
@@ -151,7 +207,47 @@ What it does (Incus 7.7's own installer, not part of this repo):
 Automatic. The task only starts the agent **while the `agent:config` CD is
 attached**, so `attach_agent_media` stays `true` from now on.
 
-Check from the host: `incus exec <remote>:win11-ref -- cmd /c ver`.
+Check from the host. Replace `<remote>` with your Incus remote name:
+
+```sh
+incus exec <remote>:win11-ref -- cmd /c ver
+```
+
+It should print a line like `Microsoft Windows [Version 10.0.26100.xxxx]`.
+
+For an interactive prompt, use `cmd` (or `powershell`) explicitly. Type `exit`
+to leave:
+
+```sh
+incus exec <remote>:win11-ref -- cmd
+```
+
+`incus shell <remote>:win11-ref` also opens `cmd.exe`. It relies on this
+implementation setting `image.os` to exactly `Windows`: with any other value
+(for example `Windows 11`) the Incus 7.7 client runs `su -l` instead and fails
+with `Error: Command not found` (see docs/ENVIRONMENT.md).
+
+**Right after the VM starts, the agent isn't up yet.** `incus shell` and
+`incus exec` then fail with:
+
+```
+Error: VM agent isn't currently running
+```
+
+Wait and try again. Nobody needs to log in: the agent starts by itself at the
+Windows sign-in screen. Measured on 2026-12-07: about **20–30 seconds** after
+the VM starts on a normal boot, and **a few minutes** on the boots that finish
+installing Windows updates. To wait for it, run this from the host; it returns
+as soon as the agent answers:
+
+```sh
+until incus exec <remote>:win11-ref -T -- cmd /c ver; do sleep 5; done
+```
+
+The delay is by design: the agent isn't a normal auto-start service. At every
+boot the **Incus Agent Setup** scheduled task copies the agent from the
+`agent:config` CD, ejects the CD, opens the firewall rule, then starts the
+**Incus-Agent** service.
 
 ## 7. Hand back to the agent: final validation
 
@@ -159,7 +255,7 @@ Check from the host: `incus exec <remote>:win11-ref -- cmd /c ver`.
 scripts/verify-windows.sh
 ```
 
-It checks over the agent: `incus exec`/`incus shell`; a DHCP address in
+It checks over the agent: `incus exec` and an interactive `cmd` session; a DHCP address in
 `incus list`; edition **Windows 11 Education N**, build **26100.x** (24H2);
 Secure Boot on; TPM present and ready; no devices with problems; the viosock
 and VirtIO network drivers; the agent service and its startup task; the install
@@ -174,13 +270,30 @@ runs `scripts/verify-windows.sh --snapshot`.
 
 - **Activation**: prod only. The test instance stays unactivated.
 - **Windows Update**: run it until there's nothing left, then reboot.
-- **BitLocker / device encryption**: 24H2 can turn on device encryption by
-  itself, and the vTPM qualifies. Either:
-  - save the recovery key **outside the VM**:
-    `manage-bde -protectors -get C:` (Administrator), or the Microsoft
-    account/Entra key backup; or
-  - for this test VM, turn it off: Settings → Privacy & security → Device
-    encryption → Off (or `manage-bde -off C:`).
+- **BitLocker / device encryption**: 24H2 turns on device encryption by
+  itself, and the vTPM qualifies. Seen 2026-12-06 right after OOBE: `C:`
+  fully encrypted, protection **off** (`verify-windows.sh` reports
+  `VolumeStatus=1 ProtectionStatus=0`). Protection switches on as soon as a
+  recovery key is backed up (for example by signing in with a Microsoft or
+  Entra account). Decide **before** the `clean-install` snapshot. Either:
+  - **test VM: turn it off.** Settings → Privacy & security → Device
+    encryption → Off, or in an Administrator PowerShell:
+
+    ```powershell
+    manage-bde -off C:
+    ```
+
+    Decryption runs in the background. Check progress with
+    `manage-bde -status C:` and wait for *Fully Decrypted*.
+  - **prod: keep it and save the recovery key outside the VM.** In an
+    Administrator PowerShell:
+
+    ```powershell
+    manage-bde -protectors -get C:
+    ```
+
+    Or use the Microsoft account/Entra key backup.
+
   Losing the vTPM state (for example a copy that doesn't carry the TPM)
   without the recovery key means losing the disk.
 - **Media Feature Pack**: N editions ship without Windows Media Player and the
